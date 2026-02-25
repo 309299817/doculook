@@ -4,12 +4,15 @@ import uvicorn
 import click
 from pathlib import Path
 from glob import glob
-from fastapi import FastAPI, UploadFile, File, Form
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
-from typing import List, Optional
+from typing import List, Optional, Union
 from loguru import logger
 from base64 import b64encode
+import requests
+import tempfile
+from urllib.parse import urlparse
 
 from doculook.cli.common import aio_do_parse, read_fn, pdf_suffixes, image_suffixes, office_suffixes
 from doculook.utils.cli_parser import arg_parse
@@ -26,6 +29,63 @@ def encode_image(image_path: str) -> str:
     """Encode image using base64"""
     with open(image_path, "rb") as f:
         return b64encode(f.read()).decode()
+
+
+def download_file_from_url(url: str, output_dir: str) -> Path:
+    """从URL下载文件到指定目录
+    
+    Args:
+        url: 文件的URL地址
+        output_dir: 输出目录
+        
+    Returns:
+        Path: 下载文件的本地路径
+        
+    Raises:
+        HTTPException: 下载失败时抛出异常
+    """
+    try:
+        # 验证URL格式
+        parsed_url = urlparse(url)
+        if not parsed_url.scheme or not parsed_url.netloc:
+            raise HTTPException(status_code=400, detail=f"Invalid URL format: {url}")
+        
+        # 发送HTTP请求下载文件
+        response = requests.get(url, stream=True, timeout=30)
+        response.raise_for_status()
+        
+        # 从URL或Content-Disposition头获取文件名
+        filename = None
+        if 'content-disposition' in response.headers:
+            content_disposition = response.headers['content-disposition']
+            if 'filename=' in content_disposition:
+                filename = content_disposition.split('filename=')[1].strip('"')
+        
+        if not filename:
+            # 从URL路径提取文件名
+            filename = os.path.basename(parsed_url.path)
+            if not filename or '.' not in filename:
+                # 如果无法从URL获取文件名，使用临时文件名
+                filename = f"downloaded_file_{uuid.uuid4().hex[:8]}"
+        
+        # 创建本地文件路径
+        local_path = Path(output_dir) / filename
+        
+        # 写入文件
+        with open(local_path, 'wb') as f:
+            for chunk in response.iter_content(chunk_size=8192):
+                if chunk:
+                    f.write(chunk)
+        
+        logger.info(f"Successfully downloaded file from {url} to {local_path}")
+        return local_path
+        
+    except requests.exceptions.RequestException as e:
+        logger.error(f"Failed to download file from {url}: {e}")
+        raise HTTPException(status_code=400, detail=f"Failed to download file from URL: {str(e)}")
+    except Exception as e:
+        logger.error(f"Unexpected error downloading file from {url}: {e}")
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {str(e)}")
 
 
 def get_infer_result(file_suffix_identifier: str, pdf_name: str, parse_dir: str) -> Optional[str]:
@@ -45,11 +105,15 @@ async def root():
         content={
             "service": "DocuLook Document Parser API",
             "version": __version__,
-            "description": "支持解析PDF、图片和Office文档的智能文档处理服务",
+            "description": "支持解析PDF、图片和Office文档的智能文档处理服务，支持文件上传和网络URL下载",
             "supported_formats": {
                 "pdf": pdf_suffixes,
                 "images": image_suffixes,
                 "office": office_suffixes
+            },
+            "input_methods": {
+                "file_upload": "支持直接上传文件",
+                "url_download": "支持从HTTP/HTTPS URL下载文件"
             },
             "endpoints": {
                 "parse": "/file_parse",
@@ -116,9 +180,10 @@ async def get_supported_formats():
 
 @app.post(path="/file_parse",
           summary="解析文档",
-          description="上传并解析PDF、图片或Office文档（Word/Excel/PowerPoint），返回Markdown格式结果")
+          description="上传并解析PDF、图片或Office文档（Word/Excel/PowerPoint），或从网络URL下载文档进行解析，返回Markdown格式结果")
 async def parse_document(
-        files: List[UploadFile] = File(..., description="要解析的文档文件，支持PDF、图片（png/jpg/jpeg/webp/gif）和Office文档（docx/doc/xlsx/xls/pptx/ppt）"),
+        files: Optional[List[UploadFile]] = File(None, description="要解析的文档文件，支持PDF、图片（png/jpg/jpeg/webp/gif）和Office文档（docx/doc/xlsx/xls/pptx/ppt）"),
+        file_urls: Optional[List[str]] = Form(None, description="要解析的文档文件URL列表，支持HTTP/HTTPS协议的文档链接"),
         output_dir: str = Form("./output", description="输出目录路径"),
         lang_list: List[str] = Form(["ch"], description="OCR语言列表，支持中文(ch)、英文(en)、韩文(korean)、日文(japan)等"),
         backend: str = Form("pipeline", description="处理后端，仅支持: pipeline"),
@@ -141,6 +206,13 @@ async def parse_document(
     # 获取命令行配置参数
     config = getattr(app.state, "config", {})
 
+    # 验证输入参数
+    if not files and not file_urls:
+        raise HTTPException(
+            status_code=400, 
+            detail="Either 'files' or 'file_urls' must be provided"
+        )
+
     try:
         # 创建唯一的输出目录
         unique_dir = os.path.join(output_dir, str(uuid.uuid4()))
@@ -154,16 +226,19 @@ async def parse_document(
         office_files = []  # 单独存储Office文件信息
 
         all_images = True
-        for file in files:
-            content = await file.read()
-            file_path = Path(file.filename)
+        
+        # 处理上传的文件
+        if files:
+            for file in files:
+                content = await file.read()
+                file_path = Path(file.filename)
 
-            # 如果是支持的文件格式（PDF、图片、Office文档），使用read_fn处理
-            if file_path.suffix.lower() in pdf_suffixes + image_suffixes + office_suffixes:
-                # 创建临时文件
-                temp_path = Path(unique_dir) / file_path.name
-                with open(temp_path, "wb") as f:
-                    f.write(content)
+                # 如果是支持的文件格式（PDF、图片、Office文档），使用read_fn处理
+                if file_path.suffix.lower() in pdf_suffixes + image_suffixes + office_suffixes:
+                    # 创建临时文件
+                    temp_path = Path(unique_dir) / file_path.name
+                    with open(temp_path, "wb") as f:
+                        f.write(content)
 
                 try:
                     # 检查是否为Office文档
@@ -203,12 +278,61 @@ async def parse_document(
                 # 标记是否全为图片
                 if file_path.suffix.lower() not in image_suffixes:
                     all_images = False
-            else:
-                return JSONResponse(
-                    status_code=400,
-                    content={"error": f"Unsupported file type: {file_path.suffix}"}
-                )
+                else:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"error": f"Unsupported file type: {file_path.suffix}"}
+                    )
 
+        # 处理URL文件
+        if file_urls:
+            for url in file_urls:
+                try:
+                    # 下载文件到临时目录
+                    downloaded_file_path = download_file_from_url(url, unique_dir)
+                    file_path = downloaded_file_path
+                    
+                    # 检查文件格式是否支持
+                    if file_path.suffix.lower() in pdf_suffixes + image_suffixes + office_suffixes:
+                        # 检查是否为Office文档
+                        if file_path.suffix.lower() in ['.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt']:
+                            has_office_docs = True
+                            if file_path.suffix.lower() in ['.docx', '.doc']:
+                                logger.info(f"从URL下载的Word文档: {file_path.name}")
+                            elif file_path.suffix.lower() in ['.xlsx', '.xls']:
+                                logger.info(f"从URL下载的Excel文档: {file_path.name}")
+                            elif file_path.suffix.lower() in ['.pptx', '.ppt']:
+                                logger.info(f"从URL下载的PowerPoint文档: {file_path.name}")
+                            
+                            # Office文档：单独存储，不加入PDF处理列表
+                            office_files.append({
+                                'name': file_path.stem,
+                                'path': str(file_path),
+                                'type': file_path.suffix.lower()
+                            })
+                            logger.info(f"从URL下载的Office文档 {file_path.name} 将使用直接处理模式")
+                        
+                        else:
+                            # 非Office文档：进行PDF读取
+                            pdf_bytes = read_fn(file_path)
+                            pdf_bytes_list.append(pdf_bytes)
+                            pdf_file_names.append(file_path.stem)
+                            original_file_paths.append(str(file_path))
+                        
+                        # 标记是否全为图片
+                        if file_path.suffix.lower() not in image_suffixes:
+                            all_images = False
+                    else:
+                        return JSONResponse(
+                            status_code=400,
+                            content={"error": f"Unsupported file type from URL {url}: {file_path.suffix}"}
+                        )
+                        
+                except Exception as e:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"error": f"Failed to process URL {url}: {str(e)}"}
+                    )
 
         # 设置语言列表，确保与文件数量一致
         actual_lang_list = lang_list
